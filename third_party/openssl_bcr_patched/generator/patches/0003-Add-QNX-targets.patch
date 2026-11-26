@@ -1,0 +1,396 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: S-CORE <score@eclipse.org>
+Date: Thu, 3 Dec 2026 16:16:04 +0000
+Subject: [PATCH 3/4] Add QNX targets
+
+Adds qnx-x86_64 / qnx-aarch64 Configure targets (BASE_unix, -D_QNX_SOURCE)
+and their pre-generated variants, selected by @platforms//os:qnx.
+_QNX_SOURCE is also defined for the no-asm fallback, which otherwise lacks
+Dl_info in crypto/dso/dso_dlfcn.c.
+---
+ generator/common.py             | 11 ++++++-
+ generator/generate_constants.py | 30 +++++++++++++++++--
+ overlay/BUILD.bazel             | 51 +++++++++++++++++++++++++++++++++
+ overlay/bazel/pregen.bzl        |  2 ++
+ overlay/configs/BUILD.bazel     | 18 ++++++++++++
+ 5 files changed, 108 insertions(+), 4 deletions(-)
+
+diff --git a/generator/common.py b/generator/common.py
+index e52d9a7..20fcdf8 100644
+--- a/generator/common.py
++++ b/generator/common.py
+@@ -38,6 +38,8 @@ ANDROID_X86 = "android-x86_64"
+ IOS_ARM64 = "ios64-cross"
+ FREEBSD_X86 = "BSD-x86_64"
+ FREEBSD_ARM64 = "BSD-aarch64"
++QNX_X86 = "qnx-x86_64"
++QNX_ARM64 = "qnx-aarch64"
+ 
+ LINUX_PLATFORMS = [LINUX_ARM64, LINUX_X86, LINUX_RISCV64, LINUX_PPC64LE, LINUX_S390X, LINUX_ARM]
+ MAC_PLATFORMS = [MAC_ARM64, MAC_X86]
+@@ -46,7 +48,10 @@ WINDOWS_PLATFORMS = [WINDOWS_ARM64, WINDOWS_X86]
+ ANDROID_PLATFORMS = [ANDROID_ARM64, ANDROID_X86]
+ IOS_PLATFORMS = [IOS_ARM64]
+ FREEBSD_PLATFORMS = [FREEBSD_ARM64, FREEBSD_X86]
+-ALL_PLATFORMS = UNIX_PLATFORMS + WINDOWS_PLATFORMS + ANDROID_PLATFORMS + IOS_PLATFORMS + FREEBSD_PLATFORMS
++QNX_PLATFORMS = [QNX_ARM64, QNX_X86]
++ALL_PLATFORMS = (
++    UNIX_PLATFORMS + WINDOWS_PLATFORMS + ANDROID_PLATFORMS + IOS_PLATFORMS + FREEBSD_PLATFORMS + QNX_PLATFORMS
++)
+ 
+ NO_ASM_TARGET = "no-asm"
+ 
+@@ -69,6 +74,8 @@ PLATFORM_CONSTRAINTS: dict[str, tuple[str, str]] = {
+     "ios_arm64": ("@platforms//os:ios", "@platforms//cpu:arm64"),
+     "freebsd_x86_64": ("@platforms//os:freebsd", "@platforms//cpu:x86_64"),
+     "freebsd_aarch64": ("@platforms//os:freebsd", "@platforms//cpu:aarch64"),
++    "qnx_x86_64": ("@platforms//os:qnx", "@platforms//cpu:x86_64"),
++    "qnx_aarch64": ("@platforms//os:qnx", "@platforms//cpu:aarch64"),
+ }
+ 
+ _CONFIG_NAME_MAP = {
+@@ -87,6 +94,8 @@ _CONFIG_NAME_MAP = {
+     IOS_ARM64: "ios_arm64",
+     FREEBSD_X86: "freebsd_x86_64",
+     FREEBSD_ARM64: "freebsd_aarch64",
++    QNX_X86: "qnx_x86_64",
++    QNX_ARM64: "qnx_aarch64",
+     NO_ASM_TARGET: "no_asm",
+ }
+ 
+diff --git a/generator/generate_constants.py b/generator/generate_constants.py
+index ac25370..015c4b6 100644
+--- a/generator/generate_constants.py
++++ b/generator/generate_constants.py
+@@ -299,11 +299,35 @@ def _bazel_config_name(platform: str) -> str:
+     return f"{get_configure_target(platform)}-bazel"
+ 
+ 
++# Targets upstream's Configurations/ does not know; config.conf body per target.
++_QNX_TARGET_BODY = """\
++        inherit_from   => [ "BASE_unix" ],
++        cppflags       => add("-D_QNX_SOURCE"),
++        ex_libs        => "",
++        bn_ops         => "SIXTY_FOUR_BIT_LONG RC4_CHAR",
++        asm_arch       => '{asm_arch}',
++        perlasm_scheme => '{perlasm_scheme}',
++        thread_scheme  => "pthreads",
++        dso_scheme     => undef,
++        shared_target  => "linux-shared",
++        shared_cflag   => "-fPIC",
++        shared_ldflag  => "-shared",
++"""
++_CUSTOM_TARGETS = {
++    "qnx-x86_64": _QNX_TARGET_BODY.format(asm_arch="x86_64", perlasm_scheme="elf"),
++    "qnx-aarch64": _QNX_TARGET_BODY.format(asm_arch="aarch64", perlasm_scheme="linux64"),
++}
++
++
+ def write_config_file(openssl_dir: Path, platform: str) -> None:
+     target = get_configure_target(platform)
+     name = _bazel_config_name(platform)
+     override = _ANDROID_CONFIG_OVERRIDES.get(target)
+-    if override:
++    custom = _CUSTOM_TARGETS.get(target)
++    if custom:
++        with (openssl_dir / "config.conf").open("w") as f:
++            f.write(f"(\n    '{name}' => {{\n{custom}    }}\n);\n")
++    elif override:
+         with (openssl_dir / "config.conf").open("w") as f:
+             f.write(
+                 f"""(
+@@ -736,7 +760,7 @@ HERMETIC_ENV = {json.dumps(_HERMETIC_ENV, indent=indent)}
+ _PERLASM_FLAVORS: dict[str, dict[str, Any]] = {
+     "elf": {
+         "source_platform": "linux-x86_64-clang",
+-        "consumers": ["linux_x86_64", "android_x86_64", "freebsd_x86_64"],
++        "consumers": ["linux_x86_64", "android_x86_64", "freebsd_x86_64", "qnx_x86_64"],
+         "probe_profile": "gnu",
+     },
+     "macosx": {
+@@ -751,7 +775,7 @@ _PERLASM_FLAVORS: dict[str, dict[str, Any]] = {
+     },
+     "linux64": {
+         "source_platform": "darwin64-arm64-cc",
+-        "consumers": ["linux_aarch64", "android_arm64", "freebsd_aarch64"],
++        "consumers": ["linux_aarch64", "android_arm64", "freebsd_aarch64", "qnx_aarch64"],
+         "probe_profile": "gnu",
+     },
+     "linux32": {
+diff --git a/overlay/BUILD.bazel b/overlay/BUILD.bazel
+index edd99af..e3c1f2b 100644
+--- a/overlay/BUILD.bazel
++++ b/overlay/BUILD.bazel
+@@ -171,6 +171,28 @@ load(
+     "NO_ASM_DEFINES",
+     "NO_ASM_SSL_EXTRA_SRCS",
+ )
++load(
++    "//bazel/constants:qnx_aarch64.bzl",
++    _QNX_AARCH64_ASM_APP_EXTRA = "ASM_APP_EXTRA_SRCS",
++    _QNX_AARCH64_ASM_CRYPTO_EXTRA = "ASM_CRYPTO_EXTRA_SRCS",
++    _QNX_AARCH64_ASM_SSL_EXTRA = "ASM_SSL_EXTRA_SRCS",
++    _QNX_AARCH64_LIBCRYPTO_DEFINES = "LIBCRYPTO_DEFINES",
++    _QNX_AARCH64_LIBSSL_DEFINES = "LIBSSL_DEFINES",
++    _QNX_AARCH64_OPENSSL_APP_DEFINES = "OPENSSL_APP_DEFINES",
++    _QNX_AARCH64_OPENSSL_DEFINES = "OPENSSL_DEFINES",
++    _QNX_AARCH64_PERLASM_ENTRIES = "PERLASM",
++)
++load(
++    "//bazel/constants:qnx_x86_64.bzl",
++    _QNX_X86_64_ASM_APP_EXTRA = "ASM_APP_EXTRA_SRCS",
++    _QNX_X86_64_ASM_CRYPTO_EXTRA = "ASM_CRYPTO_EXTRA_SRCS",
++    _QNX_X86_64_ASM_SSL_EXTRA = "ASM_SSL_EXTRA_SRCS",
++    _QNX_X86_64_LIBCRYPTO_DEFINES = "LIBCRYPTO_DEFINES",
++    _QNX_X86_64_LIBSSL_DEFINES = "LIBSSL_DEFINES",
++    _QNX_X86_64_OPENSSL_APP_DEFINES = "OPENSSL_APP_DEFINES",
++    _QNX_X86_64_OPENSSL_DEFINES = "OPENSSL_DEFINES",
++    _QNX_X86_64_PERLASM_ENTRIES = "PERLASM",
++)
+ load(
+     "//bazel/constants:templates.bzl",
+     "DOFILE_SRC_TEMPLATES",
+@@ -269,11 +291,13 @@ perl_library(
+         "//configs:freebsd_x86_64": ["configdata/freebsd_x86_64/configdata.pm"],
+         "//configs:ios_arm64": ["configdata/ios_arm64/configdata.pm"],
+         "//configs:linux_aarch64": ["configdata/linux_aarch64/configdata.pm"],
++        "//configs:qnx_aarch64": ["configdata/qnx_aarch64/configdata.pm"],
+         "//configs:linux_arm": ["configdata/linux_arm/configdata.pm"],
+         "//configs:linux_ppc64le": ["configdata/linux_ppc64le/configdata.pm"],
+         "//configs:linux_riscv64": ["configdata/linux_riscv64/configdata.pm"],
+         "//configs:linux_s390x": ["configdata/linux_s390x/configdata.pm"],
+         "//configs:linux_x86_64": ["configdata/linux_x86_64/configdata.pm"],
++        "//configs:qnx_x86_64": ["configdata/qnx_x86_64/configdata.pm"],
+         "//configs:windows_arm64": ["configdata/windows_arm64/configdata.pm"],
+         "//configs:windows_x64": ["configdata/windows_x64/configdata.pm"],
+         "//conditions:default": ["configdata/no_asm/configdata.pm"],
+@@ -288,11 +312,13 @@ perl_library(
+         "//configs:freebsd_x86_64": ["configdata/freebsd_x86_64"],
+         "//configs:ios_arm64": ["configdata/ios_arm64"],
+         "//configs:linux_aarch64": ["configdata/linux_aarch64"],
++        "//configs:qnx_aarch64": ["configdata/qnx_aarch64"],
+         "//configs:linux_arm": ["configdata/linux_arm"],
+         "//configs:linux_ppc64le": ["configdata/linux_ppc64le"],
+         "//configs:linux_riscv64": ["configdata/linux_riscv64"],
+         "//configs:linux_s390x": ["configdata/linux_s390x"],
+         "//configs:linux_x86_64": ["configdata/linux_x86_64"],
++        "//configs:qnx_x86_64": ["configdata/qnx_x86_64"],
+         "//configs:windows_arm64": ["configdata/windows_arm64"],
+         "//configs:windows_x64": ["configdata/windows_x64"],
+         "//conditions:default": ["configdata/no_asm"],
+@@ -391,11 +417,13 @@ _PERLASM = {
+         _FREEBSD_X86_64_PERLASM_ENTRIES,
+         _IOS_ARM64_PERLASM_ENTRIES,
+         _LINUX_AARCH64_PERLASM_ENTRIES,
++        _QNX_AARCH64_PERLASM_ENTRIES,
+         _LINUX_ARM_PERLASM_ENTRIES,
+         _LINUX_PPC64LE_PERLASM_ENTRIES,
+         _LINUX_RISCV64_PERLASM_ENTRIES,
+         _LINUX_S390X_PERLASM_ENTRIES,
+         _LINUX_X86_64_PERLASM_ENTRIES,
++        _QNX_X86_64_PERLASM_ENTRIES,
+         _WINDOWS_ARM64_PERLASM_ENTRIES,
+         _WINDOWS_X64_PERLASM_ENTRIES,
+     ]
+@@ -427,11 +455,13 @@ openssl_perlasm(
+         "//configs:freebsd_x86_64": "elf",
+         "//configs:ios_arm64": "ios64",
+         "//configs:linux_aarch64": "linux64",
++        "//configs:qnx_aarch64": "linux64",
+         "//configs:linux_arm": "linux32",
+         "//configs:linux_ppc64le": "linux64le",
+         "//configs:linux_riscv64": "linux64",
+         "//configs:linux_s390x": "64",
+         "//configs:linux_x86_64": "elf",
++        "//configs:qnx_x86_64": "elf",
+         "//configs:windows_arm64_clang": "linux64",
+         "//configs:windows_arm64_clang_cl": "win64",
+         "//configs:windows_arm64_mingw": "linux64",
+@@ -452,11 +482,13 @@ openssl_perlasm(
+         "//configs:freebsd_x86_64": openssl_perlasm_tools(_FREEBSD_X86_64_PERLASM_ENTRIES),
+         "//configs:ios_arm64": openssl_perlasm_tools(_IOS_ARM64_PERLASM_ENTRIES),
+         "//configs:linux_aarch64": openssl_perlasm_tools(_LINUX_AARCH64_PERLASM_ENTRIES),
++        "//configs:qnx_aarch64": openssl_perlasm_tools(_QNX_AARCH64_PERLASM_ENTRIES),
+         "//configs:linux_arm": openssl_perlasm_tools(_LINUX_ARM_PERLASM_ENTRIES),
+         "//configs:linux_ppc64le": openssl_perlasm_tools(_LINUX_PPC64LE_PERLASM_ENTRIES),
+         "//configs:linux_riscv64": openssl_perlasm_tools(_LINUX_RISCV64_PERLASM_ENTRIES),
+         "//configs:linux_s390x": openssl_perlasm_tools(_LINUX_S390X_PERLASM_ENTRIES),
+         "//configs:linux_x86_64": openssl_perlasm_tools(_LINUX_X86_64_PERLASM_ENTRIES),
++        "//configs:qnx_x86_64": openssl_perlasm_tools(_QNX_X86_64_PERLASM_ENTRIES),
+         "//configs:windows_arm64": openssl_perlasm_tools(_WINDOWS_ARM64_PERLASM_ENTRIES),
+         "//configs:windows_x64": openssl_perlasm_tools(_WINDOWS_X64_PERLASM_ENTRIES),
+         "//conditions:default": {},
+@@ -514,6 +546,7 @@ COMMON_OPENSSL_COPTS = [
+     "//configs:android_arm64": ["-mno-outline-atomics"],
+     "//configs:freebsd_aarch64": ["-mno-outline-atomics"],
+     "//configs:linux_aarch64": ["-mno-outline-atomics"],
++    "//configs:qnx_aarch64": ["-mno-outline-atomics"],
+     "//conditions:default": [],
+ }) + select({
+     "//configs:windows_clang_cl": _MSVC_WARNING_COPTS,
+@@ -541,7 +574,10 @@ COMMON_DEFINES = select({
+ # and must not propagate to consumers via CcInfo. (It already keeps winsock.h
+ # out of windows.h, so _WINSOCKAPI_ is not defined as well: winsock2.h defines
+ # it itself, and a second definition is a C4005 warning in every file.)
++# _QNX_SOURCE is in the QNX Configure targets' cppflags; repeated here because
++# the no-asm fallback compiles with the generic NO_ASM_DEFINES.
+ COMMON_LOCAL_DEFINES = select({
++    "@platforms//os:qnx": ["_QNX_SOURCE"],
+     "@platforms//os:windows": ["WIN32_LEAN_AND_MEAN"],
+     "//conditions:default": [],
+ })
+@@ -649,11 +685,13 @@ cc_library(
+             "//configs:_asm_freebsd_x86_64": _FREEBSD_X86_64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
+             "//configs:_asm_ios_arm64": _IOS_ARM64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
+             "//configs:_asm_linux_aarch64": _LINUX_AARCH64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
++            "//configs:_asm_qnx_aarch64": _QNX_AARCH64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
+             "//configs:_asm_linux_arm": _LINUX_ARM_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
+             "//configs:_asm_linux_ppc64le": _LINUX_PPC64LE_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
+             "//configs:_asm_linux_riscv64": _LINUX_RISCV64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
+             "//configs:_asm_linux_s390x": _LINUX_S390X_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
+             "//configs:_asm_linux_x86_64": _LINUX_X86_64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
++            "//configs:_asm_qnx_x86_64": _QNX_X86_64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
+             "//configs:_asm_windows_arm64": _WINDOWS_ARM64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
+             "//configs:_asm_windows_x64": _WINDOWS_X64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
+             # No-asm escape hatch (mutually exclusive with _asm_*/_pregen_asm_*)
+@@ -669,11 +707,13 @@ cc_library(
+             "//configs:_pregen_asm_freebsd_x86_64": _FREEBSD_X86_64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_elf"],
+             "//configs:_pregen_asm_ios_arm64": _IOS_ARM64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_ios64"],
+             "//configs:_pregen_asm_linux_aarch64": _LINUX_AARCH64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_linux64"],
++            "//configs:_pregen_asm_qnx_aarch64": _QNX_AARCH64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_linux64"],
+             "//configs:_pregen_asm_linux_arm": _LINUX_ARM_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_linux32"],
+             "//configs:_pregen_asm_linux_ppc64le": _LINUX_PPC64LE_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_linux64le"],
+             "//configs:_pregen_asm_linux_riscv64": _LINUX_RISCV64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_riscv64"],
+             "//configs:_pregen_asm_linux_s390x": _LINUX_S390X_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_s390x"],
+             "//configs:_pregen_asm_linux_x86_64": _LINUX_X86_64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_elf"],
++            "//configs:_pregen_asm_qnx_x86_64": _QNX_X86_64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_elf"],
+             "//configs:_pregen_asm_windows_arm64": _WINDOWS_ARM64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_win64"],
+             "//configs:_pregen_asm_windows_x64": _WINDOWS_X64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_masm"],
+             # mingw-gcc and clang assemble GNU syntax, not MASM.
+@@ -699,11 +739,13 @@ cc_library(
+         "//configs:_asm_freebsd_x86_64": _FREEBSD_X86_64_OPENSSL_DEFINES + _FREEBSD_X86_64_LIBCRYPTO_DEFINES,
+         "//configs:_asm_ios_arm64": _IOS_ARM64_OPENSSL_DEFINES + _IOS_ARM64_LIBCRYPTO_DEFINES,
+         "//configs:_asm_linux_aarch64": _LINUX_AARCH64_OPENSSL_DEFINES + _LINUX_AARCH64_LIBCRYPTO_DEFINES,
++        "//configs:_asm_qnx_aarch64": _QNX_AARCH64_OPENSSL_DEFINES + _QNX_AARCH64_LIBCRYPTO_DEFINES,
+         "//configs:_asm_linux_arm": _LINUX_ARM_OPENSSL_DEFINES + _LINUX_ARM_LIBCRYPTO_DEFINES,
+         "//configs:_asm_linux_ppc64le": _LINUX_PPC64LE_OPENSSL_DEFINES + _LINUX_PPC64LE_LIBCRYPTO_DEFINES,
+         "//configs:_asm_linux_riscv64": _LINUX_RISCV64_OPENSSL_DEFINES + _LINUX_RISCV64_LIBCRYPTO_DEFINES,
+         "//configs:_asm_linux_s390x": _LINUX_S390X_OPENSSL_DEFINES + _LINUX_S390X_LIBCRYPTO_DEFINES,
+         "//configs:_asm_linux_x86_64": _LINUX_X86_64_OPENSSL_DEFINES + _LINUX_X86_64_LIBCRYPTO_DEFINES,
++        "//configs:_asm_qnx_x86_64": _QNX_X86_64_OPENSSL_DEFINES + _QNX_X86_64_LIBCRYPTO_DEFINES,
+         "//configs:_asm_windows_arm64": _WINDOWS_ARM64_OPENSSL_DEFINES + _WINDOWS_ARM64_LIBCRYPTO_DEFINES,
+         "//configs:_asm_windows_x64": _WINDOWS_X64_OPENSSL_DEFINES + _WINDOWS_X64_LIBCRYPTO_DEFINES,
+         "//configs:_no_asm_fallback": NO_ASM_DEFINES,
+@@ -715,6 +757,7 @@ cc_library(
+         "//conditions:default": [],
+     }),
+     linkopts = select({
++        "@platforms//os:qnx": [],
+         "@platforms//os:linux": [
+             "-ldl",
+             "-pthread",
+@@ -753,11 +796,13 @@ cc_library(
+             "//configs:_asm_freebsd_x86_64": _FREEBSD_X86_64_ASM_SSL_EXTRA,
+             "//configs:_asm_ios_arm64": _IOS_ARM64_ASM_SSL_EXTRA,
+             "//configs:_asm_linux_aarch64": _LINUX_AARCH64_ASM_SSL_EXTRA,
++            "//configs:_asm_qnx_aarch64": _QNX_AARCH64_ASM_SSL_EXTRA,
+             "//configs:_asm_linux_arm": _LINUX_ARM_ASM_SSL_EXTRA,
+             "//configs:_asm_linux_ppc64le": _LINUX_PPC64LE_ASM_SSL_EXTRA,
+             "//configs:_asm_linux_riscv64": _LINUX_RISCV64_ASM_SSL_EXTRA,
+             "//configs:_asm_linux_s390x": _LINUX_S390X_ASM_SSL_EXTRA,
+             "//configs:_asm_linux_x86_64": _LINUX_X86_64_ASM_SSL_EXTRA,
++            "//configs:_asm_qnx_x86_64": _QNX_X86_64_ASM_SSL_EXTRA,
+             "//configs:_asm_windows_arm64": _WINDOWS_ARM64_ASM_SSL_EXTRA,
+             "//configs:_asm_windows_x64": _WINDOWS_X64_ASM_SSL_EXTRA,
+             "//configs:_no_asm_fallback": NO_ASM_SSL_EXTRA_SRCS,
+@@ -774,11 +819,13 @@ cc_library(
+         "//configs:_asm_freebsd_x86_64": _FREEBSD_X86_64_OPENSSL_DEFINES + _FREEBSD_X86_64_LIBSSL_DEFINES,
+         "//configs:_asm_ios_arm64": _IOS_ARM64_OPENSSL_DEFINES + _IOS_ARM64_LIBSSL_DEFINES,
+         "//configs:_asm_linux_aarch64": _LINUX_AARCH64_OPENSSL_DEFINES + _LINUX_AARCH64_LIBSSL_DEFINES,
++        "//configs:_asm_qnx_aarch64": _QNX_AARCH64_OPENSSL_DEFINES + _QNX_AARCH64_LIBSSL_DEFINES,
+         "//configs:_asm_linux_arm": _LINUX_ARM_OPENSSL_DEFINES + _LINUX_ARM_LIBSSL_DEFINES,
+         "//configs:_asm_linux_ppc64le": _LINUX_PPC64LE_OPENSSL_DEFINES + _LINUX_PPC64LE_LIBSSL_DEFINES,
+         "//configs:_asm_linux_riscv64": _LINUX_RISCV64_OPENSSL_DEFINES + _LINUX_RISCV64_LIBSSL_DEFINES,
+         "//configs:_asm_linux_s390x": _LINUX_S390X_OPENSSL_DEFINES + _LINUX_S390X_LIBSSL_DEFINES,
+         "//configs:_asm_linux_x86_64": _LINUX_X86_64_OPENSSL_DEFINES + _LINUX_X86_64_LIBSSL_DEFINES,
++        "//configs:_asm_qnx_x86_64": _QNX_X86_64_OPENSSL_DEFINES + _QNX_X86_64_LIBSSL_DEFINES,
+         "//configs:_asm_windows_arm64": _WINDOWS_ARM64_OPENSSL_DEFINES + _WINDOWS_ARM64_LIBSSL_DEFINES,
+         "//configs:_asm_windows_x64": _WINDOWS_X64_OPENSSL_DEFINES + _WINDOWS_X64_LIBSSL_DEFINES,
+         "//configs:_no_asm_fallback": NO_ASM_DEFINES,
+@@ -814,11 +861,13 @@ cc_binary(
+             "//configs:_asm_freebsd_x86_64": _FREEBSD_X86_64_ASM_APP_EXTRA,
+             "//configs:_asm_ios_arm64": _IOS_ARM64_ASM_APP_EXTRA,
+             "//configs:_asm_linux_aarch64": _LINUX_AARCH64_ASM_APP_EXTRA,
++            "//configs:_asm_qnx_aarch64": _QNX_AARCH64_ASM_APP_EXTRA,
+             "//configs:_asm_linux_arm": _LINUX_ARM_ASM_APP_EXTRA,
+             "//configs:_asm_linux_ppc64le": _LINUX_PPC64LE_ASM_APP_EXTRA,
+             "//configs:_asm_linux_riscv64": _LINUX_RISCV64_ASM_APP_EXTRA,
+             "//configs:_asm_linux_s390x": _LINUX_S390X_ASM_APP_EXTRA,
+             "//configs:_asm_linux_x86_64": _LINUX_X86_64_ASM_APP_EXTRA,
++            "//configs:_asm_qnx_x86_64": _QNX_X86_64_ASM_APP_EXTRA,
+             "//configs:_asm_windows_arm64": _WINDOWS_ARM64_ASM_APP_EXTRA,
+             "//configs:_asm_windows_x64": _WINDOWS_X64_ASM_APP_EXTRA,
+             "//configs:_no_asm_fallback": NO_ASM_APP_EXTRA_SRCS,
+@@ -840,11 +889,13 @@ cc_binary(
+         "//configs:_asm_freebsd_x86_64": _FREEBSD_X86_64_OPENSSL_APP_DEFINES,
+         "//configs:_asm_ios_arm64": _IOS_ARM64_OPENSSL_APP_DEFINES,
+         "//configs:_asm_linux_aarch64": _LINUX_AARCH64_OPENSSL_APP_DEFINES,
++        "//configs:_asm_qnx_aarch64": _QNX_AARCH64_OPENSSL_APP_DEFINES,
+         "//configs:_asm_linux_arm": _LINUX_ARM_OPENSSL_APP_DEFINES,
+         "//configs:_asm_linux_ppc64le": _LINUX_PPC64LE_OPENSSL_APP_DEFINES,
+         "//configs:_asm_linux_riscv64": _LINUX_RISCV64_OPENSSL_APP_DEFINES,
+         "//configs:_asm_linux_s390x": _LINUX_S390X_OPENSSL_APP_DEFINES,
+         "//configs:_asm_linux_x86_64": _LINUX_X86_64_OPENSSL_APP_DEFINES,
++        "//configs:_asm_qnx_x86_64": _QNX_X86_64_OPENSSL_APP_DEFINES,
+         "//configs:_asm_windows_arm64": _WINDOWS_ARM64_OPENSSL_APP_DEFINES,
+         "//configs:_asm_windows_x64": _WINDOWS_X64_OPENSSL_APP_DEFINES,
+         "//configs:_no_asm_fallback": [],
+diff --git a/overlay/bazel/pregen.bzl b/overlay/bazel/pregen.bzl
+index 4848558..1781111 100644
+--- a/overlay/bazel/pregen.bzl
++++ b/overlay/bazel/pregen.bzl
+@@ -17,6 +17,8 @@ _PREGEN_PLATFORMS = [
+     "linux_riscv64",
+     "linux_s390x",
+     "linux_x86_64",
++    "qnx_aarch64",
++    "qnx_x86_64",
+     "windows_arm64",
+     "windows_x64",
+ ]
+diff --git a/overlay/configs/BUILD.bazel b/overlay/configs/BUILD.bazel
+index d477f40..0a06509 100644
+--- a/overlay/configs/BUILD.bazel
++++ b/overlay/configs/BUILD.bazel
+@@ -32,6 +32,15 @@ config_setting(
+     visibility = ["//visibility:public"],
+ )
+ 
++config_setting(
++    name = "qnx_aarch64",
++    constraint_values = [
++        "@platforms//os:qnx",
++        "@platforms//cpu:aarch64",
++    ],
++    visibility = ["//visibility:public"],
++)
++
+ config_setting(
+     name = "linux_x86_64",
+     constraint_values = [
+@@ -41,6 +50,15 @@ config_setting(
+     visibility = ["//visibility:public"],
+ )
+ 
++config_setting(
++    name = "qnx_x86_64",
++    constraint_values = [
++        "@platforms//os:qnx",
++        "@platforms//cpu:x86_64",
++    ],
++    visibility = ["//visibility:public"],
++)
++
+ config_setting(
+     name = "windows_arm64",
+     constraint_values = [

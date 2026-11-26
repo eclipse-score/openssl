@@ -1,0 +1,404 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: S-CORE <score@eclipse.org>
+Date: Thu, 3 Dec 2026 16:16:04 +0000
+Subject: [PATCH 1/4] Make the no-<feature> flags update configuration.h
+
+The generated //:no-<feature> flags only add a private -DOPENSSL_NO_<FEATURE>
+copt. include/openssl/configuration.h, the header consumers compile against,
+keeps the default configuration, so consumers see the API of features the
+library was built without, and Configure's disable cascades (e.g. no-sock
+also disables dgram, dtls and quic) are not applied at all.
+
+The generator now runs Configure once more per feature with no-<feature>
+and records the OPENSSL_NO_* macros that differ from the default
+configuration in bazel/constants/feature_gates.bzl (FEATURE_MACROS).
+Cascades only depend on the features already disabled and on the processor,
+so one platform per distinct default configuration is enough; the generator
+checks that all of them agree. bazel/feature_gating.bzl inserts the macros of
+the set flags into configuration.h, for the pre-generated and the Perl path.
+---
+ generator/generate_constants.py   | 150 +++++++++++++++++++++++++++++-
+ overlay/bazel/feature_gating.bzl  |  65 +++++++++++++
+ overlay/bazel/openssl_genrule.bzl |  18 +++-
+ overlay/bazel/pregen.bzl          |  11 ++-
+ 4 files changed, 233 insertions(+), 11 deletions(-)
+ create mode 100644 overlay/bazel/feature_gating.bzl
+
+diff --git a/generator/generate_constants.py b/generator/generate_constants.py
+index 595a7ae..c10eb27 100644
+--- a/generator/generate_constants.py
++++ b/generator/generate_constants.py
+@@ -17,8 +17,11 @@ import os
+ import re
+ import shutil
+ import subprocess
++import tempfile
+ import time
++from concurrent.futures import ThreadPoolExecutor
+ from pathlib import Path
++from queue import Queue
+ from typing import Any, Callable, NamedTuple, TypeVar
+ 
+ from common import (
+@@ -217,7 +220,13 @@ class PlatformData(NamedTuple):
+         return set(self.openssl_app_srcs)
+ 
+ 
+-def run_configure(openssl_dir: Path, platform: str, perl_path: str = "perl") -> None:
++def run_configure(
++    openssl_dir: Path,
++    platform: str,
++    perl_path: str = "perl",
++    extra_options: tuple[str, ...] = (),
++    quiet: bool = False,
++) -> None:
+     """Run OpenSSL's Configure for a given target platform.
+ 
+     We only need configdata.pm from this step. On non-Windows hosts,
+@@ -242,17 +251,19 @@ def run_configure(openssl_dir: Path, platform: str, perl_path: str = "perl") ->
+     ]
+     if platform == NO_ASM_TARGET:
+         configure_cmd.append("no-asm")
++    configure_cmd += extra_options
+ 
+     env = os.environ.copy()
+     if platform in WINDOWS_PLATFORMS:
+         env["CONFIGURE_INSIST"] = "1"
+ 
+-    result = subprocess.run(configure_cmd, cwd=openssl_dir, env=env)
++    output = subprocess.DEVNULL if quiet else None
++    result = subprocess.run(configure_cmd, cwd=openssl_dir, env=env, stdout=output, stderr=output)
+     if not configdata_path.exists():
+         raise RuntimeError(
+             f"Configure for {platform} failed and configdata.pm was not produced. Exit code: {result.returncode}"
+         )
+-    if result.returncode != 0:
++    if result.returncode != 0 and not quiet:
+         print(
+             f"  WARNING: Configure exited {result.returncode} for {platform}, "
+             f"but configdata.pm exists -- proceeding (Makefile generation "
+@@ -323,9 +334,11 @@ def extract_platform_data(
+     platform: str,
+     srcs: OverlaySources,
+     perl_path: str = "perl",
++    extra_options: tuple[str, ...] = (),
++    quiet: bool = False,
+ ) -> PlatformData:
+     """Run Configure and extract source lists for a platform."""
+-    run_configure(openssl_dir, platform, perl_path=perl_path)
++    run_configure(openssl_dir, platform, perl_path=perl_path, extra_options=extra_options, quiet=quiet)
+ 
+     simple_platform = "windows" if "WIN" in get_configure_target(platform) else "unix"
+     proc = subprocess.run(
+@@ -978,6 +991,10 @@ def pregenerate_templates(
+         raise RuntimeError(
+             "include/openssl/configuration.h was not detected as platform-specific; configdata stubs are suspect"
+         )
++    # bazel/feature_gating.bzl inserts the feature flags' macros after this marker.
++    for header in generated_dir.glob("*/include/openssl/configuration.h"):
++        if _CONFIGURATION_H_MARKER not in header.read_text():
++            raise RuntimeError(f"{header} lacks the marker bazel/feature_gating.bzl inserts at")
+     for out in platform_specific:
+         print(f"    platform-specific: {out}")
+ 
+@@ -1243,6 +1260,121 @@ def get_user_features(disablables: list[str]) -> list[str]:
+     return sorted(f for f in disablables if f not in _SKIP_DISABLABLES)
+ 
+ 
++# Must match CONFIGURATION_H_MARKER in overlay/bazel/feature_gating.bzl.
++_CONFIGURATION_H_MARKER = " * OpenSSL was configured with the following options:\n */\n"
++
++
++class FeatureGating(NamedTuple):
++    """What Configure changes for each `no-<feature>` on top of the default configuration."""
++
++    # feature -> OPENSSL_NO_* macros it adds to configuration.h, cascades included.
++    macros: dict[str, list[str]]
++
++
++def _default_macros(data: PlatformData) -> set[str]:
++    return set(data.config_header_data.openssl_feature_defines)
++
++
++def _attribution_platforms(platform_data: dict[str, PlatformData]) -> list[str]:
++    """Platforms on which every feature is configured once more with no-<feature>.
++
++    Configure's disable cascades depend only on the features already disabled
++    and on the processor, so one platform per distinct default configuration
++    yields the macros of every platform.
++    """
++    groups: dict[tuple[frozenset[str], str], str] = {}
++    for platform, data in platform_data.items():
++        groups.setdefault((frozenset(_default_macros(data)), data.config_header_data.processor), platform)
++    return list(groups.values())
++
++
++def _configure_features(
++    openssl_dir: Path,
++    jobs: list[tuple[str, str]],
++    srcs: OverlaySources,
++    perl_path: str,
++) -> dict[tuple[str, str], PlatformData]:
++    """Run Configure with no-<feature> for every (platform, feature) job, in parallel."""
++    workers = max(1, min(os.cpu_count() or 1, len(jobs)))
++    print(f"  {len(jobs)} Configure runs on {workers} workers...")
++    with tempfile.TemporaryDirectory(prefix="openssl-features-") as tmp:
++        # Configure writes into the source tree, so every worker gets its own copy.
++        workdirs: Queue[Path] = Queue()
++        for i in range(workers):
++            workdir = Path(tmp) / str(i)
++            shutil.copytree(openssl_dir, workdir, symlinks=True)
++            workdirs.put(workdir)
++
++        def run(job: tuple[str, str]) -> PlatformData:
++            platform, feature = job
++            workdir = workdirs.get()
++            try:
++                return extract_platform_data(
++                    workdir, platform, srcs, perl_path=perl_path, extra_options=(f"no-{feature}",), quiet=True
++                )
++            finally:
++                workdirs.put(workdir)
++
++        with ThreadPoolExecutor(workers) as pool:
++            return dict(zip(jobs, pool.map(run, jobs)))
++
++
++def compute_feature_gating(
++    openssl_dir: Path,
++    platform_data: dict[str, PlatformData],
++    features: list[str],
++    srcs: OverlaySources,
++    perl_path: str = "perl",
++) -> FeatureGating:
++    """Measure what each //:no-<feature> flag has to change, by running Configure with no-<feature>.
++
++    Features a platform already disables by default have no effect there and
++    are skipped.
++    """
++    platforms = _attribution_platforms(platform_data)
++    print(f"  attribution platforms: {', '.join(platforms)}")
++    jobs = [
++        (platform, feature)
++        for platform in platforms
++        for feature in features
++        if _feature_to_define(feature)[2:] not in _default_macros(platform_data[platform])
++    ]
++    results = _configure_features(openssl_dir, jobs, srcs, perl_path)
++
++    macros: dict[str, dict[str, set[str]]] = {}
++    for (platform, feature), data in results.items():
++        macros.setdefault(feature, {})[platform] = _default_macros(data) - _default_macros(platform_data[platform])
++
++    # One table serves every platform. A macro another platform already
++    # defines by default is harmless (#ifndef-guarded), anything else must agree.
++    feature_macros = {}
++    for feature, per_platform in sorted(macros.items()):
++        union = set().union(*per_platform.values())
++        for platform, found in per_platform.items():
++            if union - found - _default_macros(platform_data[platform]):
++                raise RuntimeError(f"no-{feature} cascades differently on {platform}: {sorted(found)} vs {sorted(union)}")
++        feature_macros[feature] = sorted(union)
++    return FeatureGating(macros=feature_macros)
++
++
++def write_feature_gates_bzl(constants_dir: Path, features: list[str], gating: FeatureGating) -> None:
++    """Write feature_gates.bzl, consumed by bazel/feature_gating.bzl."""
++    indent = " " * 4
++    content = f"""\
++# Generated code. DO NOT EDIT.
++#
++# Effect of each //:no-<feature> flag, measured by running Configure with
++# no-<feature> on top of the platforms' default configurations.
++
++# Every feature with a //:no-<feature> flag.
++ALL_FEATURES = {json.dumps(features, indent=indent)}
++
++# feature -> OPENSSL_NO_* macros added to configuration.h (cascades included).
++FEATURE_MACROS = {json.dumps(gating.macros, indent=indent, sort_keys=True)}
++"""
++    (constants_dir / "feature_gates.bzl").write_text(content)
++
++
+ def write_features_bzl(
+     constants_dir: Path,
+     features: list[str],
+@@ -1578,6 +1710,16 @@ def main(
+     print("=== Generating feature toggle flags ===")
+     write_features_bzl(constants_dir, user_features, known_platforms)
+ 
++    print("=== Attributing configuration.h macros to the feature flags ===")
++    gating = compute_feature_gating(
++        openssl_dir,
++        {**platform_data, NO_ASM_TARGET: no_asm_data},
++        user_features,
++        srcs,
++        perl_path=perl_path,
++    )
++    write_feature_gates_bzl(constants_dir, user_features, gating)
++
+     print("=== Generating per-platform configdata stubs ===")
+     generate_configdata_stubs(platform_data, no_asm_data, out, srcs)
+ 
+diff --git a/overlay/bazel/feature_gating.bzl b/overlay/bazel/feature_gating.bzl
+new file mode 100644
+index 0000000..c014ab3
+--- /dev/null
++++ b/overlay/bazel/feature_gating.bzl
+@@ -0,0 +1,65 @@
++"""Applies the //:no-<feature> flags the way Configure applies no-<feature>.
++
++The overlay is generated from each platform's default configuration, so
++include/openssl/configuration.h is rewritten at build time with the
++OPENSSL_NO_* macros bazel/constants/feature_gates.bzl recorded for each set
++flag (Configure's disable cascades included). Consumers then see the API of
++the library that was actually built.
++"""
++
++load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
++load("//bazel/constants:feature_gates.bzl", "ALL_FEATURES", "FEATURE_MACROS")
++
++FEATURE_FLAGS_ATTRS = {
++    "_feature_flags": attr.label_keyed_string_dict(
++        default = {Label("//:no-" + feature): feature for feature in ALL_FEATURES},
++        providers = [BuildSettingInfo],
++    ),
++}
++
++# Present in configuration.h since OpenSSL 3.0; the generator checks every
++# pre-generated configuration.h for it.
++CONFIGURATION_H_MARKER = " * OpenSSL was configured with the following options:\n */\n"
++
++def disabled_features(ctx):
++    """Features whose //:no-<feature> flag is set.
++
++    Args:
++        ctx: Context of a rule with FEATURE_FLAGS_ATTRS.
++
++    Returns:
++        List of feature names.
++    """
++    return [feature for flag, feature in ctx.attr._feature_flags.items() if flag[BuildSettingInfo].value]
++
++def configuration_h_macros(ctx):
++    """OPENSSL_NO_* macros the set flags add to configuration.h.
++
++    Args:
++        ctx: Context of a rule with FEATURE_FLAGS_ATTRS.
++
++    Returns:
++        Dict used as an ordered set of macro names.
++    """
++    return {macro: None for feature in disabled_features(ctx) for macro in FEATURE_MACROS.get(feature, [])}
++
++def write_configuration_h(ctx, template, output):
++    """Write configuration.h with the macros of configuration_h_macros added.
++
++    Args:
++        ctx: Context of a rule with FEATURE_FLAGS_ATTRS.
++        template: configuration.h as rendered for the default configuration.
++        output: The declared include/openssl/configuration.h.
++    """
++    macros = sorted(configuration_h_macros(ctx))
++    if not macros:
++        ctx.actions.symlink(output = output, target_file = template)
++        return
++    block = "".join(["# ifndef {0}\n#  define {0}\n# endif\n".format(macro) for macro in macros])
++    ctx.actions.expand_template(
++        template = template,
++        output = output,
++        substitutions = {
++            CONFIGURATION_H_MARKER: CONFIGURATION_H_MARKER + "\n/* Disabled by flags of the Bazel overlay: */\n" + block,
++        },
++    )
+diff --git a/overlay/bazel/openssl_genrule.bzl b/overlay/bazel/openssl_genrule.bzl
+index 3ba1891..8fe94cc 100644
+--- a/overlay/bazel/openssl_genrule.bzl
++++ b/overlay/bazel/openssl_genrule.bzl
+@@ -12,6 +12,7 @@ The file lists are not hardcoded here: they are generated into
+ whatever OpenSSL version the overlay was generated for.
+ """
+ 
++load("//bazel:feature_gating.bzl", "FEATURE_FLAGS_ATTRS", "write_configuration_h")
+ load("//bazel/constants:generated_srcs.bzl", "COMMON_GENERATED_CRYPTO_SRCS", "GENERATED_CRYPTO_EXTRA_SRCS")
+ load(
+     "//bazel/constants:templates.bzl",
+@@ -61,11 +62,18 @@ def _run_dofile(ctx):
+     args.use_param_file("@%s", use_always = True)
+     args.set_param_file_format("multiline")
+ 
++    dofile_outs = []
+     for target, output in ctx.attr.templates_map.items():
+         template_file = target.files.to_list()[0]
+         out_file = ctx.actions.declare_file(output)
+         inputs.append(template_file)
+         (app_outs if _is_app_output(output) else crypto_outs).append(out_file)
++        if output == "include/openssl/configuration.h":
++            # Rendered aside, then completed with the feature flags' macros.
++            rendered = ctx.actions.declare_file(output + ".dofile")
++            write_configuration_h(ctx, rendered, out_file)
++            out_file = rendered
++        dofile_outs.append(out_file)
+         args.add("--in=" + template_file.path)
+         args.add("--out=" + out_file.path)
+ 
+@@ -73,9 +81,9 @@ def _run_dofile(ctx):
+         executable = ctx.executable._batch_dofile,
+         arguments = [args],
+         inputs = inputs,
+-        outputs = crypto_outs + app_outs,
++        outputs = dofile_outs,
+         mnemonic = "OpenSSLDofile",
+-        progress_message = "Generating %d template files" % (len(crypto_outs) + len(app_outs)),
++        progress_message = "Generating %d template files" % len(dofile_outs),
+         toolchain = None,
+     )
+     return crypto_outs, app_outs
+@@ -149,8 +157,10 @@ crypto/buildinf.h, and apps/progs.h. In "srcs" mode: the source templates and
+ scripts for the current configuration, and apps/progs.c.
+ 
+ Outputs under apps/ (progs.*, and on 4.1+ apps/include/configuration.h) go
+-into OutputGroupInfo("app"); everything else into DefaultInfo.""",
+-    attrs = {
++into OutputGroupInfo("app"); everything else into DefaultInfo.
++include/openssl/configuration.h gets the OPENSSL_NO_* macros of the set
++//:no-<feature> flags.""",
++    attrs = FEATURE_FLAGS_ATTRS | {
+         "mode": attr.string(
+             mandatory = True,
+             values = ["hdrs", "srcs"],
+diff --git a/overlay/bazel/pregen.bzl b/overlay/bazel/pregen.bzl
+index 879f8ac..4848558 100644
+--- a/overlay/bazel/pregen.bzl
++++ b/overlay/bazel/pregen.bzl
+@@ -1,5 +1,6 @@
+ """Rules and macros for pre-generated OpenSSL files."""
+ 
++load("//bazel:feature_gating.bzl", "FEATURE_FLAGS_ATTRS", "write_configuration_h")
+ load("//bazel/constants:generated_srcs.bzl", "COMMON_GENERATED_CRYPTO_SRCS", "GENERATED_CRYPTO_EXTRA_SRCS")
+ 
+ _PREGEN_PLATFORMS = [
+@@ -39,7 +40,10 @@ def _pregen_files_impl(ctx):
+         for src in srcs:
+             canonical = _strip_prefix(src.short_path, prefix)
+             out = ctx.actions.declare_file(canonical)
+-            ctx.actions.symlink(output = out, target_file = src)
++            if canonical == "include/openssl/configuration.h":
++                write_configuration_h(ctx, src, out)
++            else:
++                ctx.actions.symlink(output = out, target_file = src)
+             (app_outs if canonical.startswith("apps/") else crypto_outs).append(out)
+ 
+     return [
+@@ -57,8 +61,9 @@ downstream cc_library targets can switch between pregen and Perl via
+ select() without changing include paths.
+ 
+ Files whose canonical path starts with "apps/" are placed in the "app"
+-output group; all others appear in DefaultInfo.""",
+-    attrs = {
++output group; all others appear in DefaultInfo. include/openssl/configuration.h
++gets the OPENSSL_NO_* macros of the set //:no-<feature> flags.""",
++    attrs = FEATURE_FLAGS_ATTRS | {
+         "common_prefix": attr.string(
+             doc = "Path prefix to strip from common_srcs entries.",
+             default = "generated/common/",

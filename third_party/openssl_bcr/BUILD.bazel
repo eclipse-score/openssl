@@ -1,0 +1,62 @@
+# *******************************************************************************
+# Copyright (c) 2026 Contributors to the Eclipse Foundation
+#
+# See the NOTICE file(s) distributed with this work for additional
+# information regarding copyright ownership.
+#
+# This program and the accompanying materials are made available under the
+# terms of the Apache License Version 2.0 which is available at
+# https://www.apache.org/licenses/LICENSE-2.0
+#
+# SPDX-License-Identifier: Apache-2.0
+# *******************************************************************************
+
+# OpenSSL of the BCR module (@openssl_bcr), see README.md.
+# All targets build with the toolchain adaptation of openssl_transition.bzl (gnu11, ...).
+
+load(":openssl_features.bzl", "FEATURE_REDUCTION_ALL", "FEATURE_REDUCTION_HEADER_ONLY")
+load(":openssl_transition.bzl", "openssl_bcr_configured")
+
+# The BCR module has no QNX variants; QNX uses //third_party/openssl_qnx.
+_NOT_QNX = select({
+    "@platforms//os:qnx": ["@platforms//:incompatible"],
+    "//conditions:default": [],
+})
+
+# BCR defaults: no feature disabled, assembly allowed.
+openssl_bcr_configured(
+    name = "openssl",
+    target_compatible_with = _NOT_QNX,
+    visibility = ["//visibility:public"],
+    deps = [
+        "@openssl_bcr//:crypto",
+        "@openssl_bcr//:ssl",
+    ],
+)
+
+# Reduced to the features without sources to drop: the library builds, but configuration.h does
+# not tell consumers about the disabled features.
+openssl_bcr_configured(
+    name = "openssl_reduced_features_header_only",
+    disabled_features = FEATURE_REDUCTION_HEADER_ONLY,
+    tags = ["manual"],
+    target_compatible_with = _NOT_QNX,
+    deps = [
+        "@openssl_bcr//:crypto",
+        "@openssl_bcr//:ssl",
+    ],
+)
+
+# Reduced to the complete S-CORE feature set: the build fails, because the
+# sources of the disabled features are still compiled (e.g. include/crypto/aria.h:
+# #error ARIA is disabled).
+openssl_bcr_configured(
+    name = "openssl_reduced_features_all",
+    disabled_features = FEATURE_REDUCTION_ALL,
+    tags = ["manual"],
+    target_compatible_with = _NOT_QNX,
+    deps = [
+        "@openssl_bcr//:crypto",
+        "@openssl_bcr//:ssl",
+    ],
+)

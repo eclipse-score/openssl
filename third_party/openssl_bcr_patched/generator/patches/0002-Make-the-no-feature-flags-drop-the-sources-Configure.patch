@@ -1,0 +1,438 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: S-CORE <score@eclipse.org>
+Date: Thu, 3 Dec 2026 16:16:04 +0000
+Subject: [PATCH 2/4] Make the no-<feature> flags drop the sources Configure
+ drops
+
+Configure drops the sources of a disabled feature through build.info
+(crypto/<feature> directories and IF[$disabled{...}] blocks). Most of them
+have no #ifndef guard: crypto/cms/*, ssl/quic/*, crypto/aria.h even
+#errors. So with configuration.h fixed, most flags still break the build.
+
+The per-feature Configure runs now also record the files each feature drops
+(FEATURE_SRC_GATES: source, generated or assembly file -> features), and the
+srcs of :crypto, :ssl and :openssl are filtered by the set flags. Which
+features drop a file does not depend on the platform (checked on every
+attributed platform that has the file), so besides one platform per default
+configuration only platforms with files not seen yet (assembly) are added.
+The generator fails if a flag would add sources.
+---
+ generator/generate_constants.py  |  63 ++++++++--
+ overlay/BUILD.bazel              | 190 ++++++++++++++++---------------
+ overlay/bazel/feature_gating.bzl |  49 +++++++-
+ 3 files changed, 204 insertions(+), 98 deletions(-)
+
+diff --git a/generator/generate_constants.py b/generator/generate_constants.py
+index c10eb27..ac25370 100644
+--- a/generator/generate_constants.py
++++ b/generator/generate_constants.py
+@@ -1269,23 +1269,48 @@ class FeatureGating(NamedTuple):
+ 
+     # feature -> OPENSSL_NO_* macros it adds to configuration.h, cascades included.
+     macros: dict[str, list[str]]
++    # source or generated output path -> features whose flag removes it.
++    src_gates: dict[str, list[str]]
+ 
+ 
+ def _default_macros(data: PlatformData) -> set[str]:
+     return set(data.config_header_data.openssl_feature_defines)
+ 
+ 
++def _gateable_paths(data: PlatformData) -> set[str]:
++    return (
++        set(data.libcrypto_srcs)
++        | set(data.libssl_srcs)
++        | set(data.openssl_app_srcs)
++        | set(data.libcrypto_generated_srcs)
++        | set(data.libssl_generated_srcs)
++        | set(data.openssl_app_generated_srcs)
++        | set(data.perlasm)
++    )
++
++
+ def _attribution_platforms(platform_data: dict[str, PlatformData]) -> list[str]:
+     """Platforms on which every feature is configured once more with no-<feature>.
+ 
+     Configure's disable cascades depend only on the features already disabled
+     and on the processor, so one platform per distinct default configuration
+-    yields the macros of every platform.
++    yields the macros of every platform. Which features drop a file does not
++    depend on the platform (checked on every attributed platform that has the
++    file), so further platforms are only added until each file of each
++    platform occurs on one of them; mostly for their assembly.
+     """
+     groups: dict[tuple[frozenset[str], str], str] = {}
+     for platform, data in platform_data.items():
+         groups.setdefault((frozenset(_default_macros(data)), data.config_header_data.processor), platform)
+-    return list(groups.values())
++    platforms = list(groups.values())
++
++    uncovered = set().union(*(_gateable_paths(data) for data in platform_data.values()))
++    uncovered -= set().union(*(_gateable_paths(platform_data[platform]) for platform in platforms))
++    while uncovered:
++        best = max(platform_data, key=lambda platform: len(_gateable_paths(platform_data[platform]) & uncovered))
++        platforms.append(best)
++        uncovered -= _gateable_paths(platform_data[best])
++    return platforms
+ 
+ 
+ def _configure_features(
+@@ -1328,8 +1353,10 @@ def compute_feature_gating(
+ ) -> FeatureGating:
+     """Measure what each //:no-<feature> flag has to change, by running Configure with no-<feature>.
+ 
+-    Features a platform already disables by default have no effect there and
+-    are skipped.
++    The difference to the platform's default configuration is the OPENSSL_NO_*
++    macros (Configure's disable cascades included) and the sources build.info
++    drops. Features a platform already disables by default have no effect
++    there and are skipped.
+     """
+     platforms = _attribution_platforms(platform_data)
+     print(f"  attribution platforms: {', '.join(platforms)}")
+@@ -1342,8 +1369,15 @@ def compute_feature_gating(
+     results = _configure_features(openssl_dir, jobs, srcs, perl_path)
+ 
+     macros: dict[str, dict[str, set[str]]] = {}
++    gates: dict[str, dict[str, set[str]]] = {}
+     for (platform, feature), data in results.items():
+-        macros.setdefault(feature, {})[platform] = _default_macros(data) - _default_macros(platform_data[platform])
++        base = platform_data[platform]
++        macros.setdefault(feature, {})[platform] = _default_macros(data) - _default_macros(base)
++        added = _gateable_paths(data) - _gateable_paths(base)
++        if added:
++            raise RuntimeError(f"no-{feature} adds sources on {platform}, which the overlay cannot express: {sorted(added)}")
++        for path in _gateable_paths(base) - _gateable_paths(data):
++            gates.setdefault(path, {}).setdefault(platform, set()).add(feature)
+ 
+     # One table serves every platform. A macro another platform already
+     # defines by default is harmless (#ifndef-guarded), anything else must agree.
+@@ -1354,7 +1388,19 @@ def compute_feature_gating(
+             if union - found - _default_macros(platform_data[platform]):
+                 raise RuntimeError(f"no-{feature} cascades differently on {platform}: {sorted(found)} vs {sorted(union)}")
+         feature_macros[feature] = sorted(union)
+-    return FeatureGating(macros=feature_macros)
++
++    src_gates = {}
++    for path, per_platform in sorted(gates.items()):
++        union = set().union(*per_platform.values())
++        for platform in platforms:
++            if path not in _gateable_paths(platform_data[platform]):
++                continue
++            found = per_platform.get(platform, set())
++            skipped = {feature for feature in union if (platform, feature) not in results}
++            if union - found - skipped:
++                raise RuntimeError(f"{path} is gated differently on {platform}: {sorted(found)} vs {sorted(union)}")
++        src_gates[path] = sorted(union)
++    return FeatureGating(macros=feature_macros, src_gates=src_gates)
+ 
+ 
+ def write_feature_gates_bzl(constants_dir: Path, features: list[str], gating: FeatureGating) -> None:
+@@ -1371,6 +1417,9 @@ ALL_FEATURES = {json.dumps(features, indent=indent)}
+ 
+ # feature -> OPENSSL_NO_* macros added to configuration.h (cascades included).
+ FEATURE_MACROS = {json.dumps(gating.macros, indent=indent, sort_keys=True)}
++
++# Source, generated or assembly file -> features whose flag drops it from the build.
++FEATURE_SRC_GATES = {json.dumps(gating.src_gates, indent=indent, sort_keys=True)}
+ """
+     (constants_dir / "feature_gates.bzl").write_text(content)
+ 
+@@ -1710,7 +1759,7 @@ def main(
+     print("=== Generating feature toggle flags ===")
+     write_features_bzl(constants_dir, user_features, known_platforms)
+ 
+-    print("=== Attributing configuration.h macros to the feature flags ===")
++    print("=== Attributing configuration.h macros and sources to the feature flags ===")
+     gating = compute_feature_gating(
+         openssl_dir,
+         {**platform_data, NO_ASM_TARGET: no_asm_data},
+diff --git a/overlay/BUILD.bazel b/overlay/BUILD.bazel
+index c3eb49e..edd99af 100644
+--- a/overlay/BUILD.bazel
++++ b/overlay/BUILD.bazel
+@@ -6,6 +6,7 @@ load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+ load("@rules_cc//cc:cc_library.bzl", "cc_library")
+ load("@rules_perl//perl:perl.bzl", "perl_binary", "perl_library")
+ load("//bazel:collate_into_directory.bzl", "collate_into_directory")
++load("//bazel:feature_gating.bzl", "feature_gated_srcs")
+ load("//bazel:openssl_genrule.bzl", "openssl_perl_genrule")
+ load("//bazel:perlasm.bzl", "openssl_perlasm", "openssl_perlasm_args", "openssl_perlasm_scripts", "openssl_perlasm_tools")
+ load("//bazel:pregen.bzl", "pregen_overlay_targets")
+@@ -636,52 +637,55 @@ COMMON_LIBCRYPTO_HDRS = _ROOT_HDRS + glob(
+ 
+ cc_library(
+     name = "crypto",
+-    srcs = COMMON_CRYPTO_SRCS + select({
+-        # Perl perlasm fallback (all known platforms, noasm=False)
+-        "//configs:_asm_android_arm64": _ANDROID_ARM64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
+-        "//configs:_asm_android_x86_64": _ANDROID_X86_64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
+-        "//configs:_asm_darwin_arm64": _DARWIN_ARM64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
+-        "//configs:_asm_darwin_x86_64": _DARWIN_X86_64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
+-        "//configs:_asm_freebsd_aarch64": _FREEBSD_AARCH64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
+-        "//configs:_asm_freebsd_x86_64": _FREEBSD_X86_64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
+-        "//configs:_asm_ios_arm64": _IOS_ARM64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
+-        "//configs:_asm_linux_aarch64": _LINUX_AARCH64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
+-        "//configs:_asm_linux_arm": _LINUX_ARM_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
+-        "//configs:_asm_linux_ppc64le": _LINUX_PPC64LE_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
+-        "//configs:_asm_linux_riscv64": _LINUX_RISCV64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
+-        "//configs:_asm_linux_s390x": _LINUX_S390X_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
+-        "//configs:_asm_linux_x86_64": _LINUX_X86_64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
+-        "//configs:_asm_windows_arm64": _WINDOWS_ARM64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
+-        "//configs:_asm_windows_x64": _WINDOWS_X64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
+-        # No-asm escape hatch (mutually exclusive with _asm_*/_pregen_asm_*)
+-        "//configs:_no_asm_fallback": NO_ASM_CRYPTO_EXTRA_SRCS,
+-        # Pre-generated assembly (most specialized). Linux groups assume glibc;
+-        # libc constraints could come from
+-        # https://github.com/bazel-contrib/platforms_contrib/ in the future.
+-        "//configs:_pregen_asm_android_arm64": _ANDROID_ARM64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_linux64"],
+-        "//configs:_pregen_asm_android_x86_64": _ANDROID_X86_64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_elf"],
+-        "//configs:_pregen_asm_darwin_arm64": _DARWIN_ARM64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_ios64"],
+-        "//configs:_pregen_asm_darwin_x86_64": _DARWIN_X86_64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_macosx"],
+-        "//configs:_pregen_asm_freebsd_aarch64": _FREEBSD_AARCH64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_linux64"],
+-        "//configs:_pregen_asm_freebsd_x86_64": _FREEBSD_X86_64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_elf"],
+-        "//configs:_pregen_asm_ios_arm64": _IOS_ARM64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_ios64"],
+-        "//configs:_pregen_asm_linux_aarch64": _LINUX_AARCH64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_linux64"],
+-        "//configs:_pregen_asm_linux_arm": _LINUX_ARM_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_linux32"],
+-        "//configs:_pregen_asm_linux_ppc64le": _LINUX_PPC64LE_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_linux64le"],
+-        "//configs:_pregen_asm_linux_riscv64": _LINUX_RISCV64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_riscv64"],
+-        "//configs:_pregen_asm_linux_s390x": _LINUX_S390X_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_s390x"],
+-        "//configs:_pregen_asm_linux_x86_64": _LINUX_X86_64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_elf"],
+-        "//configs:_pregen_asm_windows_arm64": _WINDOWS_ARM64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_win64"],
+-        "//configs:_pregen_asm_windows_x64": _WINDOWS_X64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_masm"],
+-        # mingw-gcc and clang assemble GNU syntax, not MASM.
+-        "//configs:_pregen_asm_windows_x64_clang": _WINDOWS_X64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_mingw64"],
+-        "//configs:_pregen_asm_windows_x64_mingw": _WINDOWS_X64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_mingw64"],
+-        # Unknown platforms
+-        "//conditions:default": NO_ASM_CRYPTO_EXTRA_SRCS,
+-    }) + select({
+-        "//configs:_pregen_enabled": [":pregen_srcs"],
+-        "//conditions:default": [":perl_generated_srcs"],
+-    }),
++    srcs = feature_gated_srcs(
++        "crypto_srcs",
++        COMMON_CRYPTO_SRCS + select({
++            # Perl perlasm fallback (all known platforms, noasm=False)
++            "//configs:_asm_android_arm64": _ANDROID_ARM64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
++            "//configs:_asm_android_x86_64": _ANDROID_X86_64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
++            "//configs:_asm_darwin_arm64": _DARWIN_ARM64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
++            "//configs:_asm_darwin_x86_64": _DARWIN_X86_64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
++            "//configs:_asm_freebsd_aarch64": _FREEBSD_AARCH64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
++            "//configs:_asm_freebsd_x86_64": _FREEBSD_X86_64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
++            "//configs:_asm_ios_arm64": _IOS_ARM64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
++            "//configs:_asm_linux_aarch64": _LINUX_AARCH64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
++            "//configs:_asm_linux_arm": _LINUX_ARM_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
++            "//configs:_asm_linux_ppc64le": _LINUX_PPC64LE_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
++            "//configs:_asm_linux_riscv64": _LINUX_RISCV64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
++            "//configs:_asm_linux_s390x": _LINUX_S390X_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
++            "//configs:_asm_linux_x86_64": _LINUX_X86_64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
++            "//configs:_asm_windows_arm64": _WINDOWS_ARM64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
++            "//configs:_asm_windows_x64": _WINDOWS_X64_ASM_CRYPTO_EXTRA + [":perlasm_genfiles"],
++            # No-asm escape hatch (mutually exclusive with _asm_*/_pregen_asm_*)
++            "//configs:_no_asm_fallback": NO_ASM_CRYPTO_EXTRA_SRCS,
++            # Pre-generated assembly (most specialized). Linux groups assume glibc;
++            # libc constraints could come from
++            # https://github.com/bazel-contrib/platforms_contrib/ in the future.
++            "//configs:_pregen_asm_android_arm64": _ANDROID_ARM64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_linux64"],
++            "//configs:_pregen_asm_android_x86_64": _ANDROID_X86_64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_elf"],
++            "//configs:_pregen_asm_darwin_arm64": _DARWIN_ARM64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_ios64"],
++            "//configs:_pregen_asm_darwin_x86_64": _DARWIN_X86_64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_macosx"],
++            "//configs:_pregen_asm_freebsd_aarch64": _FREEBSD_AARCH64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_linux64"],
++            "//configs:_pregen_asm_freebsd_x86_64": _FREEBSD_X86_64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_elf"],
++            "//configs:_pregen_asm_ios_arm64": _IOS_ARM64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_ios64"],
++            "//configs:_pregen_asm_linux_aarch64": _LINUX_AARCH64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_linux64"],
++            "//configs:_pregen_asm_linux_arm": _LINUX_ARM_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_linux32"],
++            "//configs:_pregen_asm_linux_ppc64le": _LINUX_PPC64LE_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_linux64le"],
++            "//configs:_pregen_asm_linux_riscv64": _LINUX_RISCV64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_riscv64"],
++            "//configs:_pregen_asm_linux_s390x": _LINUX_S390X_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_s390x"],
++            "//configs:_pregen_asm_linux_x86_64": _LINUX_X86_64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_elf"],
++            "//configs:_pregen_asm_windows_arm64": _WINDOWS_ARM64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_win64"],
++            "//configs:_pregen_asm_windows_x64": _WINDOWS_X64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_masm"],
++            # mingw-gcc and clang assemble GNU syntax, not MASM.
++            "//configs:_pregen_asm_windows_x64_clang": _WINDOWS_X64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_mingw64"],
++            "//configs:_pregen_asm_windows_x64_mingw": _WINDOWS_X64_ASM_CRYPTO_EXTRA + ["@openssl_pregen//:asm_mingw64"],
++            # Unknown platforms
++            "//conditions:default": NO_ASM_CRYPTO_EXTRA_SRCS,
++        }) + select({
++            "//configs:_pregen_enabled": [":pregen_srcs"],
++            "//conditions:default": [":perl_generated_srcs"],
++        }),
++    ),
+     hdrs = COMMON_LIBCRYPTO_HDRS + select({
+         "//configs:_pregen_enabled": [":pregen_hdrs"],
+         "//conditions:default": [":perl_generated_hdrs"],
+@@ -738,25 +742,28 @@ COMMON_LIBSSL_HDRS = glob(include = ["ssl/**/*.h"]) + glob(
+ 
+ cc_library(
+     name = "ssl",
+-    srcs = COMMON_SSL_SRCS + select({
+-        "//configs:_asm_android_arm64": _ANDROID_ARM64_ASM_SSL_EXTRA,
+-        "//configs:_asm_android_x86_64": _ANDROID_X86_64_ASM_SSL_EXTRA,
+-        "//configs:_asm_darwin_arm64": _DARWIN_ARM64_ASM_SSL_EXTRA,
+-        "//configs:_asm_darwin_x86_64": _DARWIN_X86_64_ASM_SSL_EXTRA,
+-        "//configs:_asm_freebsd_aarch64": _FREEBSD_AARCH64_ASM_SSL_EXTRA,
+-        "//configs:_asm_freebsd_x86_64": _FREEBSD_X86_64_ASM_SSL_EXTRA,
+-        "//configs:_asm_ios_arm64": _IOS_ARM64_ASM_SSL_EXTRA,
+-        "//configs:_asm_linux_aarch64": _LINUX_AARCH64_ASM_SSL_EXTRA,
+-        "//configs:_asm_linux_arm": _LINUX_ARM_ASM_SSL_EXTRA,
+-        "//configs:_asm_linux_ppc64le": _LINUX_PPC64LE_ASM_SSL_EXTRA,
+-        "//configs:_asm_linux_riscv64": _LINUX_RISCV64_ASM_SSL_EXTRA,
+-        "//configs:_asm_linux_s390x": _LINUX_S390X_ASM_SSL_EXTRA,
+-        "//configs:_asm_linux_x86_64": _LINUX_X86_64_ASM_SSL_EXTRA,
+-        "//configs:_asm_windows_arm64": _WINDOWS_ARM64_ASM_SSL_EXTRA,
+-        "//configs:_asm_windows_x64": _WINDOWS_X64_ASM_SSL_EXTRA,
+-        "//configs:_no_asm_fallback": NO_ASM_SSL_EXTRA_SRCS,
+-        "//conditions:default": NO_ASM_SSL_EXTRA_SRCS,
+-    }),
++    srcs = feature_gated_srcs(
++        "ssl_srcs",
++        COMMON_SSL_SRCS + select({
++            "//configs:_asm_android_arm64": _ANDROID_ARM64_ASM_SSL_EXTRA,
++            "//configs:_asm_android_x86_64": _ANDROID_X86_64_ASM_SSL_EXTRA,
++            "//configs:_asm_darwin_arm64": _DARWIN_ARM64_ASM_SSL_EXTRA,
++            "//configs:_asm_darwin_x86_64": _DARWIN_X86_64_ASM_SSL_EXTRA,
++            "//configs:_asm_freebsd_aarch64": _FREEBSD_AARCH64_ASM_SSL_EXTRA,
++            "//configs:_asm_freebsd_x86_64": _FREEBSD_X86_64_ASM_SSL_EXTRA,
++            "//configs:_asm_ios_arm64": _IOS_ARM64_ASM_SSL_EXTRA,
++            "//configs:_asm_linux_aarch64": _LINUX_AARCH64_ASM_SSL_EXTRA,
++            "//configs:_asm_linux_arm": _LINUX_ARM_ASM_SSL_EXTRA,
++            "//configs:_asm_linux_ppc64le": _LINUX_PPC64LE_ASM_SSL_EXTRA,
++            "//configs:_asm_linux_riscv64": _LINUX_RISCV64_ASM_SSL_EXTRA,
++            "//configs:_asm_linux_s390x": _LINUX_S390X_ASM_SSL_EXTRA,
++            "//configs:_asm_linux_x86_64": _LINUX_X86_64_ASM_SSL_EXTRA,
++            "//configs:_asm_windows_arm64": _WINDOWS_ARM64_ASM_SSL_EXTRA,
++            "//configs:_asm_windows_x64": _WINDOWS_X64_ASM_SSL_EXTRA,
++            "//configs:_no_asm_fallback": NO_ASM_SSL_EXTRA_SRCS,
++            "//conditions:default": NO_ASM_SSL_EXTRA_SRCS,
++        }),
++    ),
+     hdrs = COMMON_LIBSSL_HDRS,
+     copts = COMMON_OPENSSL_COPTS + FEATURE_DEFINES + select({
+         "//configs:_asm_android_arm64": _ANDROID_ARM64_OPENSSL_DEFINES + _ANDROID_ARM64_LIBSSL_DEFINES,
+@@ -796,31 +803,34 @@ COMMON_APP_HDRS = _ROOT_HDRS + glob(
+ 
+ cc_binary(
+     name = "openssl",
+-    srcs = COMMON_APP_SRCS + select({
+-        "//configs:_asm_android_arm64": _ANDROID_ARM64_ASM_APP_EXTRA,
+-        "//configs:_asm_android_x86_64": _ANDROID_X86_64_ASM_APP_EXTRA,
+-        "//configs:_asm_darwin_arm64": _DARWIN_ARM64_ASM_APP_EXTRA,
+-        "//configs:_asm_darwin_x86_64": _DARWIN_X86_64_ASM_APP_EXTRA,
+-        "//configs:_asm_freebsd_aarch64": _FREEBSD_AARCH64_ASM_APP_EXTRA,
+-        "//configs:_asm_freebsd_x86_64": _FREEBSD_X86_64_ASM_APP_EXTRA,
+-        "//configs:_asm_ios_arm64": _IOS_ARM64_ASM_APP_EXTRA,
+-        "//configs:_asm_linux_aarch64": _LINUX_AARCH64_ASM_APP_EXTRA,
+-        "//configs:_asm_linux_arm": _LINUX_ARM_ASM_APP_EXTRA,
+-        "//configs:_asm_linux_ppc64le": _LINUX_PPC64LE_ASM_APP_EXTRA,
+-        "//configs:_asm_linux_riscv64": _LINUX_RISCV64_ASM_APP_EXTRA,
+-        "//configs:_asm_linux_s390x": _LINUX_S390X_ASM_APP_EXTRA,
+-        "//configs:_asm_linux_x86_64": _LINUX_X86_64_ASM_APP_EXTRA,
+-        "//configs:_asm_windows_arm64": _WINDOWS_ARM64_ASM_APP_EXTRA,
+-        "//configs:_asm_windows_x64": _WINDOWS_X64_ASM_APP_EXTRA,
+-        "//configs:_no_asm_fallback": NO_ASM_APP_EXTRA_SRCS,
+-        "//conditions:default": NO_ASM_APP_EXTRA_SRCS,
+-    }) + COMMON_APP_HDRS + select({
+-        "//configs:_pregen_enabled": [":pregen_app_hdrs"],
+-        "//conditions:default": [":perl_generated_app_hdrs"],
+-    }) + select({
+-        "//configs:_pregen_enabled": [":pregen_app_srcs"],
+-        "//conditions:default": [":perl_generated_app_srcs"],
+-    }),
++    srcs = feature_gated_srcs(
++        "openssl_srcs",
++        COMMON_APP_SRCS + select({
++            "//configs:_asm_android_arm64": _ANDROID_ARM64_ASM_APP_EXTRA,
++            "//configs:_asm_android_x86_64": _ANDROID_X86_64_ASM_APP_EXTRA,
++            "//configs:_asm_darwin_arm64": _DARWIN_ARM64_ASM_APP_EXTRA,
++            "//configs:_asm_darwin_x86_64": _DARWIN_X86_64_ASM_APP_EXTRA,
++            "//configs:_asm_freebsd_aarch64": _FREEBSD_AARCH64_ASM_APP_EXTRA,
++            "//configs:_asm_freebsd_x86_64": _FREEBSD_X86_64_ASM_APP_EXTRA,
++            "//configs:_asm_ios_arm64": _IOS_ARM64_ASM_APP_EXTRA,
++            "//configs:_asm_linux_aarch64": _LINUX_AARCH64_ASM_APP_EXTRA,
++            "//configs:_asm_linux_arm": _LINUX_ARM_ASM_APP_EXTRA,
++            "//configs:_asm_linux_ppc64le": _LINUX_PPC64LE_ASM_APP_EXTRA,
++            "//configs:_asm_linux_riscv64": _LINUX_RISCV64_ASM_APP_EXTRA,
++            "//configs:_asm_linux_s390x": _LINUX_S390X_ASM_APP_EXTRA,
++            "//configs:_asm_linux_x86_64": _LINUX_X86_64_ASM_APP_EXTRA,
++            "//configs:_asm_windows_arm64": _WINDOWS_ARM64_ASM_APP_EXTRA,
++            "//configs:_asm_windows_x64": _WINDOWS_X64_ASM_APP_EXTRA,
++            "//configs:_no_asm_fallback": NO_ASM_APP_EXTRA_SRCS,
++            "//conditions:default": NO_ASM_APP_EXTRA_SRCS,
++        }) + COMMON_APP_HDRS + select({
++            "//configs:_pregen_enabled": [":pregen_app_hdrs"],
++            "//conditions:default": [":perl_generated_app_hdrs"],
++        }) + select({
++            "//configs:_pregen_enabled": [":pregen_app_srcs"],
++            "//conditions:default": [":perl_generated_app_srcs"],
++        }),
++    ),
+     copts = COMMON_OPENSSL_COPTS + FEATURE_DEFINES + select({
+         "//configs:_asm_android_arm64": _ANDROID_ARM64_OPENSSL_APP_DEFINES,
+         "//configs:_asm_android_x86_64": _ANDROID_X86_64_OPENSSL_APP_DEFINES,
+diff --git a/overlay/bazel/feature_gating.bzl b/overlay/bazel/feature_gating.bzl
+index c36fd33..3d5372f 100644
+--- a/overlay/bazel/feature_gating.bzl
++++ b/overlay/bazel/feature_gating.bzl
+@@ -5,10 +5,14 @@ include/openssl/configuration.h is rewritten at build time with the
+ OPENSSL_NO_* macros bazel/constants/feature_gates.bzl recorded for each set
+ flag (Configure's disable cascades included). Consumers then see the API of
+ the library that was actually built.
++
++Configure also drops the sources build.info guards with a disabled feature;
++most of them have no #ifndef guard and do not compile once the feature is
++disabled. feature_gated_srcs drops them too.
+ """
+ 
+ load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
+-load("//bazel/constants:feature_gates.bzl", "ALL_FEATURES", "FEATURE_MACROS")
++load("//bazel/constants:feature_gates.bzl", "ALL_FEATURES", "FEATURE_MACROS", "FEATURE_SRC_GATES")
+ 
+ FEATURE_FLAGS_ATTRS = {
+     "_feature_flags": attr.label_keyed_string_dict(
+@@ -75,3 +79,46 @@ def write_configuration_h(ctx, template, output):
+             CONFIGURATION_H_MARKER: CONFIGURATION_H_MARKER + "\n/* Disabled by flags of the Bazel overlay: */\n" + block,
+         },
+     )
++
++def _canonical_path(file):
++    """Path of a source, generated or pre-generated file relative to the OpenSSL root."""
++    path = file.short_path
++    if path.startswith("../"):
++        path = path.split("/", 2)[2]
++    if path.startswith("generated/asm/"):
++        path = path.split("/", 3)[3]
++    return path
++
++def _openssl_feature_srcs_impl(ctx):
++    disabled = {feature: None for feature in disabled_features(ctx)}
++    srcs = [
++        src
++        for src in ctx.files.srcs
++        if not [feature for feature in FEATURE_SRC_GATES.get(_canonical_path(src), []) if feature in disabled]
++    ]
++    return [DefaultInfo(files = depset(srcs))]
++
++_openssl_feature_srcs = rule(
++    implementation = _openssl_feature_srcs_impl,
++    doc = "Forwards `srcs` without the files that a set //:no-<feature> flag drops.",
++    attrs = FEATURE_FLAGS_ATTRS | {
++        "srcs": attr.label_list(allow_files = True),
++    },
++)
++
++def feature_gated_srcs(name, srcs):
++    """Declare an _openssl_feature_srcs target and return it as a `srcs` value.
++
++    Args:
++        name: Name of the filtering target.
++        srcs: Sources of a cc_* target, typically a concatenation of selects.
++
++    Returns:
++        A list with the label of the filtering target.
++    """
++    _openssl_feature_srcs(
++        name = name,
++        srcs = srcs,
++        tags = ["manual"],
++    )
++    return [":" + name]
