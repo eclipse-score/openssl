@@ -10,3 +10,6 @@ bazel-*
 
 # OS files
 .DS_Store
+
+# Temporary files for bcr generator comparison
+third_party/openssl/gen_overlay_ref

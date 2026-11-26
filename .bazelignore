@@ -1,0 +1,4 @@
+# Generated OpenSSL overlay; consumed via openssl_repository.bzl, not as packages of this repo.
+third_party/openssl/gen_overlay
+# Review reference of the unpatched generator (generate_ref); never built.
+third_party/openssl/gen_overlay_ref

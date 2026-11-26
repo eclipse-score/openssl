@@ -1,0 +1,55 @@
+# *******************************************************************************
+# Copyright (c) 2026 Contributors to the Eclipse Foundation
+#
+# See the NOTICE file(s) distributed with this work for additional
+# information regarding copyright ownership.
+#
+# This program and the accompanying materials are made available under the
+# terms of the Apache License Version 2.0 which is available at
+# https://www.apache.org/licenses/LICENSE-2.0
+#
+# SPDX-License-Identifier: Apache-2.0
+# *******************************************************************************
+
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+
+exports_files(glob(["patches/*.patch"]))
+
+# TEMPORARY reduction (to be decided later): only the in-scope S-CORE variants are kept,
+# see strip_variants in generate.sh.
+_KEEP_VARIANTS = "linux_x86_64,linux_aarch64,qnx_x86_64,qnx_aarch64"
+
+sh_binary(
+    name = "generate",
+    srcs = ["generate.sh"],
+    args = [
+        "--generator=$(rlocationpath @openssl_generator//:README.md)",
+        "--openssl=$(rlocationpath @openssl_release//:VERSION.dat)",
+        "--config=$(rlocationpath //third_party/openssl/config:openssl_config.json)",
+        "--out=gen_overlay",
+        "--keep=" + _KEEP_VARIANTS,
+    ],
+    data = [
+        "//third_party/openssl/config:openssl_config.json",
+        "@openssl_generator//:README.md",
+        "@openssl_release//:VERSION.dat",
+    ],
+)
+
+# Review aid only: output of the unpatched upstream generator (no patches, no
+# openssl_config.json), reduced to linux_x86_64. Diff it against gen_overlay to
+# review the effect of the generator patches and the configuration.
+sh_binary(
+    name = "generate_ref",
+    srcs = ["generate.sh"],
+    args = [
+        "--generator=$(rlocationpath @openssl_generator_ref//:README.md)",
+        "--openssl=$(rlocationpath @openssl_release//:VERSION.dat)",
+        "--out=gen_overlay_ref",
+        "--keep=linux_x86_64",
+    ],
+    data = [
+        "@openssl_generator_ref//:README.md",
+        "@openssl_release//:VERSION.dat",
+    ],
+)
