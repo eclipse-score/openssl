@@ -28,17 +28,18 @@ jobs:
     name: Build (${{ matrix.name }})
     permissions:
       contents: read
+      # Allows bazel.yml to prune replaced cache generations once it supports this.
+      actions: write
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: Linux x86_64
-            bazel-target: "build //... --config=x86_64-linux"
-            upload-name: "NO UPLOAD OF TEST RESULTS CONFIGURED"
+            bazel-config: x86_64-linux
           - name: Linux aarch64
-            bazel-target: "build //... --config=aarch64-linux"
-            upload-name: "NO UPLOAD OF TEST RESULTS CONFIGURED"
-    uses: eclipse-score/cicd-workflows/.github/workflows/tests.yml@d31fdc0ba74985a71acbfa1e994fd45e2bbc5fad
+            bazel-config: aarch64-linux
+    uses: eclipse-score/cicd-workflows/.github/workflows/bazel.yml@00b5acc27d2d569526998a8d90a65c9b47cc6b6d # bazel/v0.2.0
     with:
-      bazel-target: ${{ matrix.bazel-target }}
-      upload-name: ${{ matrix.upload-name }}
+      build-targets: //...
+      bazel-configs: ${{ matrix.bazel-config }}
+      cache-key: build-${{ matrix.bazel-config }}
