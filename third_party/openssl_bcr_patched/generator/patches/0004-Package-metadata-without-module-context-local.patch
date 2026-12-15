@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: S-CORE <score@eclipse.org>
+Date: Thu, 3 Dec 2026 16:16:04 +0000
+Subject: [PATCH 4/4] Package metadata without module context (local)
+
+Not for upstream: score_openssl loads the overlay with a repository rule, in
+which module_name()/module_version() are unavailable.
+---
+ generator/generate_constants.py | 7 +++++++
+ overlay/BUILD.bazel             | 4 ++--
+ pregen/BUILD.bazel              | 4 ++--
+ 3 files changed, 11 insertions(+), 4 deletions(-)
+
+diff --git a/generator/generate_constants.py b/generator/generate_constants.py
+index 015c4b6..a3b8704 100644
+--- a/generator/generate_constants.py
++++ b/generator/generate_constants.py
+@@ -1832,6 +1832,7 @@ def main(
+             shutil.rmtree(generated_dst)
+         shutil.move(str(generated_src), str(generated_dst))
+     srcs.copy_tree(PREGEN_DIR, pregen)
++    _render_version(pregen / "BUILD.bazel", version)
+     (pregen / "WORKSPACE.bazel").write_text('workspace(name = "openssl_pregen")\n')
+     # The archive only holds files derived from OpenSSL sources; ship its license with them.
+     shutil.copyfile(openssl_dir / "LICENSE.txt", pregen / "LICENSE.txt")
+@@ -1841,6 +1842,7 @@ def main(
+     # overlay shipped to BCR, so it is copied as-is (with version overrides),
+     # except MODULE.bazel, which is rendered with the module version below.
+     srcs.copy_tree(OVERLAY_DIR, out, exclude=frozenset({"MODULE.bazel"}))
++    _render_version(out / "BUILD.bazel", version)
+ 
+     if buildifier_path:
+         print("=== Formatting with buildifier ===")
+@@ -1869,6 +1871,11 @@ def main(
+     print(f"Overlay written to: {out}")
+ 
+ 
++def _render_version(build_file: Path, version: OpenSSLVersion) -> None:
++    """Fill in the OpenSSL version so package metadata does not depend on the module context."""
++    build_file.write_text(build_file.read_text().replace("{{OPENSSL_VERSION}}", str(version)))
++
++
+ def render_module_bazel(srcs: OverlaySources, tag: str) -> str:
+     """Render overlay/MODULE.bazel for a module version.
+ 
+diff --git a/overlay/BUILD.bazel b/overlay/BUILD.bazel
+index e3c1f2b..3994bcb 100644
+--- a/overlay/BUILD.bazel
++++ b/overlay/BUILD.bazel
+@@ -232,8 +232,8 @@ package_metadata(
+     name = "package_metadata",
+     attributes = [":license"],
+     purl = purl.bazel(
+-        module_name(),
+-        module_version(),
++        "openssl",
++        "{{OPENSSL_VERSION}}",
+     ),
+     visibility = ["//visibility:public"],
+ )
+diff --git a/pregen/BUILD.bazel b/pregen/BUILD.bazel
+index 5b329ce..b61cb0d 100644
+--- a/pregen/BUILD.bazel
++++ b/pregen/BUILD.bazel
+@@ -14,8 +14,8 @@ package_metadata(
+     name = "package_metadata",
+     attributes = [":license"],
+     purl = purl.bazel(
+-        module_name(),
+-        module_version(),
++        "openssl",
++        "{{OPENSSL_VERSION}}",
+     ),
+ )
+ 
